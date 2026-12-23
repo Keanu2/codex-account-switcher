@@ -1,0 +1,122 @@
+name: Verify Windows v0.2.7
+on:
+  push:
+    branches: [verify-windows-v0.2.7]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'Keanu2/codex-account-switcher'
+    strategy:
+      fail-fast: false
+      matrix:
+        edition: [upstream, rebuild]
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      EDITION: ${{ matrix.edition }}
+      APP: Codex-Account-Switcher-windows-x64.exe
+      RELEASE_HASH: f5e45b67538daa7a851a6d988b2bb44f3f66e9ff2986a33933f878d897d3e6fa
+      SOURCE_REVISION: c20e925461f52af8f3456282684235533c7d9ad9
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: matrix.edition == 'rebuild'
+        with:
+          ref: c20e925461f52af8f3456282684235533c7d9ad9
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        if: matrix.edition == 'rebuild'
+        with:
+          dotnet-version: '10.0.x'
+      - uses: compnerd/gha-setup-swift@397094e75494a93fa8d81db0268dbc8f5d6cf7c6
+        if: matrix.edition == 'rebuild'
+        with:
+          swift-version: swift-6.3.3-release
+          swift-build: 6.3.3-RELEASE
+      - name: Build from the unchanged upstream commit
+        if: matrix.edition == 'rebuild'
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne $env:SOURCE_REVISION) { throw 'Unexpected source' }
+          swift --version
+          dotnet --version
+          ./scripts/package-windows.ps1
+      - name: Fetch the upstream release
+        if: matrix.edition == 'upstream'
+        shell: pwsh
+        run: |
+          New-Item -Path windows/artifacts -ItemType Directory -Force | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/liuzhao1225/codex-account-switcher/releases/download/v0.2.7/$env:APP" -OutFile "windows/artifacts/$env:APP"
+      - name: Check package identity
+        shell: pwsh
+        run: |
+          $file = Get-Item "windows/artifacts/$env:APP"
+          $digest = (Get-FileHash -LiteralPath $file.FullName).Hash
+          $version = $file.VersionInfo.ProductVersion
+          $same = $digest -eq $env:RELEASE_HASH
+          "edition=$env:EDITION sha256=$digest size=$($file.Length) version=$version identical=$same"
+          if ($env:EDITION -eq 'upstream' -and !$same) { throw 'Unexpected upstream binary' }
+          if ($version -notlike '0.2.7*') { throw 'Version mismatch' }
+      - name: Test self-contained package with empty data
+        shell: pwsh
+        run: |
+          $exe = (Get-Item "windows/artifacts/$env:APP").FullName
+          $env:CODEX_SWITCHER_SELF_TEST_RESULT = Join-Path $env:RUNNER_TEMP 'package-self-test.txt'
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $test = Start-Process -FilePath $exe -ArgumentList '--self-test' -WindowStyle Hidden -PassThru
+          if (!$test.WaitForExit(60000) -or $test.ExitCode -ne 0) { throw 'Package self-test failed' }
+          Get-Content -LiteralPath $env:CODEX_SWITCHER_SELF_TEST_RESULT
+      - uses: actions/upload-artifact@v4
+        if: matrix.edition == 'rebuild'
+        with:
+          name: windows-v0.2.7-rebuilt
+          path: |
+            windows/artifacts/*.exe
+            windows/artifacts/*.sha256
+          if-no-files-found: error
+          retention-days: 14
+      - name: Observe normal startup and five-minute idle refresh on the disposable runner
+        shell: pwsh
+        run: |
+          $exe = (Get-Item "windows/artifacts/$env:APP").FullName
+          $env:CODEX_SWITCHER_DATA_HOME = Join-Path $env:RUNNER_TEMP 'empty-switcher'
+          $env:CODEX_HOME = Join-Path $env:RUNNER_TEMP 'empty-codex'
+          $env:ANTIGRAVITY_HOME = Join-Path $env:RUNNER_TEMP 'empty-antigravity'
+          foreach ($folder in @($env:CODEX_SWITCHER_DATA_HOME, $env:CODEX_HOME, $env:ANTIGRAVITY_HOME)) {
+            New-Item -Path $folder -ItemType Directory | Out-Null
+          }
+          auditpol.exe /set '/subcategory:Filtering Platform Connection' /success:enable /failure:enable
+          if ($LASTEXITCODE -ne 0) { throw 'Connection auditing unavailable' }
+          $expected = @((Resolve-DnsName liuzhao1225.github.io -ErrorAction SilentlyContinue).IPAddress)
+          $start = Get-Date
+          $control = [Net.Sockets.TcpClient]::new()
+          try { $control.Connect('github.com',443) } finally { $control.Dispose() }
+          $app = Start-Process -FilePath $exe -WorkingDirectory $env:RUNNER_TEMP -WindowStyle Hidden -PassThru
+          $seen = [Collections.Generic.HashSet[int]]::new()
+          [void]$seen.Add($app.Id)
+          $stats = @{}
+          for ($round = 1; $round -le 11; $round++) {
+            Start-Sleep -Seconds 30
+            if ($app.HasExited) { throw "App exited during observation with code $($app.ExitCode)" }
+            $hosts = @(Get-Process -Name SwitcherHost -ErrorAction SilentlyContinue)
+            foreach ($child in $hosts) { [void]$seen.Add($child.Id) }
+            $events = @(Get-WinEvent -FilterHashtable @{ LogName='Security'; Id=5156,5157; StartTime=$start } -ErrorAction SilentlyContinue)
+            $stats = @{}
+            $controlSeen = $false
+            foreach ($event in $events) {
+              $fields = @{}
+              foreach ($pair in ([xml]$event.ToXml()).Event.EventData.Data) { $fields[$pair.Name] = $pair.'#text' }
+              if ($fields.ProcessID -eq "$PID" -and $fields.DestPort -eq '443') { $controlSeen = $true }
+              $image = [IO.Path]::GetFileName($fields.Application)
+              if ($image -notin @($env:APP, 'SwitcherHost.exe','codex.exe','antigravity.exe','agy.exe') -and !$seen.Contains([int]$fields.ProcessID)) { continue }
+              $address = $fields.DestAddress
+              $key = "$image event=$($event.Id) protocol=$($fields.Protocol) dest=$address port=$($fields.DestPort) matchesUpdateDNS=$($expected -contains $address)"
+              $stats[$key]++
+            }
+            "elapsed=$($round * 30)s hostCount=$($hosts.Count) control=$controlSeen destinations=$($stats.Count)"
+            $stats.GetEnumerator() | ForEach-Object { "$($_.Key) count=$($_.Value)" }
+          }
+          if (!$controlSeen -or $seen.Count -lt 2) { throw 'Missing network control or shared host' }
+          if (Test-Path (Join-Path $env:CODEX_HOME 'auth.json')) { throw 'Unexpected credentials in empty profile' }
