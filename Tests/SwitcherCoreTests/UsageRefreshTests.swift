@@ -50,7 +50,15 @@ struct UsageRefreshTests {
         await fixture.refresh()
         let attempts = await fixture.client.attempts
         #expect(attempts.values.reduce(0, +) == 2)
-        #expect(fixture.model.usageStates.values.filter { $0.refreshError != nil }.count == 2)
+        let states = fixture.model.usageStates
+        #expect(states.count == 2)
+        for state in states.values {
+            guard case .unavailable(let message) = state else {
+                Issue.record("First read failures should be unavailable without a cache")
+                continue
+            }
+            #expect(!message.isEmpty)
+        }
     }
 
     @Test func cancellationStopsQueuedReadsAndRetries() async throws {

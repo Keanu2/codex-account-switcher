@@ -32,7 +32,8 @@ jobs:
         run: |
           dotnet build windows/CodexAccountSwitcher.Checks -c Release --nologo
           if ($LASTEXITCODE -ne 0) { throw 'Fixture build failed' }
-          "SWITCHER_TEST_RPC_EXE=$pwd/windows/CodexAccountSwitcher.Checks/bin/Release/net10.0-windows/CodexAccountSwitcher.Checks.exe" >> $env:GITHUB_ENV
+          $fixture = Get-Item -LiteralPath 'windows/CodexAccountSwitcher.Checks/bin/Release/net10.0-windows/CodexAccountSwitcher.Checks.exe'
+          "SWITCHER_TEST_RPC_EXE=$($fixture.FullName)" >> $env:GITHUB_ENV
       - name: Demonstrate prior behavior on v0.2.7
         run: |
           $path = 'Sources/SwitcherCore/AccountController.swift'
@@ -40,7 +41,7 @@ jobs:
           try {
             git show c20e925461f52af8f3456282684235533c7d9ad9:Sources/SwitcherCore/AccountController.swift > $path
             if ($LASTEXITCODE -ne 0) { throw 'Could not read upstream controller' }
-            $result = swift test --filter UsageRefreshTests 2>&1
+            $result = swift test --no-parallel --filter UsageRefreshTests 2>&1
             $exit = $LASTEXITCODE
             $result | Select-Object -Last 55
             if ($exit -eq 0 -or !($result -match 'Five simulated profiles: peak reads [3-5]')) {
@@ -54,7 +55,8 @@ jobs:
         run: |
           git diff --exit-code -- Sources/SwitcherCore/AccountController.swift
           if ($LASTEXITCODE -ne 0) { throw 'Controller not restored' }
-          swift test
+          # Run suites serially on the hosted VM. The tests still exercise concurrent requests internally.
+          swift test --no-parallel
           if ($LASTEXITCODE -ne 0) { throw 'Swift tests failed' }
       - name: Package Windows x64
         run: |
