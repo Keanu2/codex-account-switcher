@@ -1,0 +1,81 @@
+name: Windows usage refresh
+on:
+  push:
+    branches: [fix/windows-usage-refresh]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    if: github.repository == 'Keanu2/codex-account-switcher'
+    runs-on: windows-latest
+    timeout-minutes: 24
+    env:
+      APP: Codex-Account-Switcher-windows-x64.exe
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: compnerd/gha-setup-swift@397094e75494a93fa8d81db0268dbc8f5d6cf7c6
+        with:
+          swift-version: swift-6.3.3-release
+          swift-build: 6.3.3-RELEASE
+      - name: Prepare simulated Codex transport
+        run: |
+          dotnet build windows/CodexAccountSwitcher.Checks -c Release --nologo
+          if ($LASTEXITCODE -ne 0) { throw 'Fixture build failed' }
+          "SWITCHER_TEST_RPC_EXE=$pwd/windows/CodexAccountSwitcher.Checks/bin/Release/net10.0-windows/CodexAccountSwitcher.Checks.exe" >> $env:GITHUB_ENV
+      - name: Demonstrate prior behavior on v0.2.7
+        run: |
+          $path = 'Sources/SwitcherCore/AccountController.swift'
+          $patched = [IO.File]::ReadAllBytes((Resolve-Path $path).Path)
+          try {
+            git show c20e925461f52af8f3456282684235533c7d9ad9:Sources/SwitcherCore/AccountController.swift > $path
+            if ($LASTEXITCODE -ne 0) { throw 'Could not read upstream controller' }
+            $result = swift test --filter UsageRefreshTests 2>&1
+            $exit = $LASTEXITCODE
+            $result | Select-Object -Last 55
+            if ($exit -eq 0 -or !($result -match 'Five simulated profiles: peak reads [3-5]')) {
+              throw 'Baseline did not demonstrate unbounded five-profile fanout'
+            }
+          } finally {
+            [IO.File]::WriteAllBytes((Resolve-Path $path).Path, $patched)
+          }
+          exit 0
+      - name: Run all Swift tests with the fix
+        run: |
+          git diff --exit-code -- Sources/SwitcherCore/AccountController.swift
+          if ($LASTEXITCODE -ne 0) { throw 'Controller not restored' }
+          swift test
+          if ($LASTEXITCODE -ne 0) { throw 'Swift tests failed' }
+      - name: Package Windows x64
+        run: |
+          ./scripts/package-windows.ps1
+          $file = Get-Item "windows/artifacts/$env:APP"
+          $digest = (Get-FileHash -LiteralPath $file.FullName).Hash
+          "Built $($file.VersionInfo.ProductVersion) SHA256=$digest"
+      - name: Test self-contained package with empty data
+        shell: pwsh
+        run: |
+          $exe = (Get-Item "windows/artifacts/$env:APP").FullName
+          $env:CODEX_SWITCHER_SELF_TEST_RESULT = Join-Path $env:RUNNER_TEMP 'package-self-test.txt'
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $test = Start-Process -FilePath $exe -ArgumentList '--self-test' -WindowStyle Hidden -PassThru
+          if (!$test.WaitForExit(60000) -or $test.ExitCode -ne 0) { throw 'Package self-test failed' }
+          Get-Content -LiteralPath $env:CODEX_SWITCHER_SELF_TEST_RESULT
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-usage-refresh
+          path: |
+            windows/artifacts/*.exe
+            windows/artifacts/*.sha256
+          if-no-files-found: error
+          retention-days: 14

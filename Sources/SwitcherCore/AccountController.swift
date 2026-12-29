@@ -334,6 +334,23 @@ open class AccountController {
         }
     }
 
+    // Limit simultaneous app-server starts without splitting a shared sign-in group.
+    private static let maxUsageGroups = 2
+
+    private nonisolated static func readUsage(
+        client: any AccountClient, home: URL, accountID: String?
+    ) async throws -> WeeklyUsage {
+        try Task.checkCancellation()
+        do {
+            return try await client.readWeeklyUsage(profileHome: home, expectedAccountID: accountID)
+        } catch CodexClientError.timeout {
+            // Retry only the read. Never repeat login, switching or credit consumption.
+            try await Task.sleep(for: .milliseconds(750))
+            try Task.checkCancellation()
+            return try await client.readWeeklyUsage(profileHome: home, expectedAccountID: accountID)
+        }
+    }
+
     private func performWeeklyUsageRefresh() async {
         guard !Task.isCancelled else { return }
         do {
@@ -373,7 +390,8 @@ open class AccountController {
         // the next read, so two of them never renew the same token at once.
         let polled = currentAccounts.filter { $0.provider == .codex && !revertedIDs.contains($0.id) }
         let groups = await store.refreshTokenGroups(for: polled)
-        await withTaskGroup(of: [UsageRefreshResult].self) { group in
+        typealias Batch = (provider: AccountProvider, results: [UsageRefreshResult])
+        await withTaskGroup(of: Batch.self) { group in
             for account in currentAccounts where account.provider == .antigravity {
                 guard let home = homes[account.id] else { continue }
                 let expectedEmail = account.email
@@ -381,41 +399,49 @@ open class AccountController {
                     do {
                         try Task.checkCancellation()
                         let usage = try await antigravity.readWeeklyUsage(profileHome: home, expectedEmail: expectedEmail)
-                        return [.success(account.id, usage)]
+                        return (.antigravity, [.success(account.id, usage)])
                     } catch {
-                        return [.failure(account.id, error.localizedDescription)]
+                        return (.antigravity, [.failure(account.id, error.localizedDescription)])
                     }
                 }
             }
+            var pending: [@Sendable () async -> Batch] = []
             for members in groups {
                 let reads = members.compactMap { id -> (id: UUID, home: URL, accountID: String?)? in
                     guard let home = homes[id], let account = polled.first(where: { $0.id == id }) else { return nil }
                     return (id, home, account.accountID)
                 }
                 guard !reads.isEmpty else { continue }
-                group.addTask { [codex, store] in
+                pending.append { [codex, store] in
                     var results: [UsageRefreshResult] = []
                     for (index, read) in reads.enumerated() {
+                        guard !Task.isCancelled else { break }
                         if index > 0 {
                             try? await store.shareRenewedRefreshTokens(beforeUpdatingProfile: { home in
                                 try await codex.stopUsageSession(profileHome: home)
                             })
                         }
                         do {
-                            try Task.checkCancellation()
-                            results.append(.success(
-                                read.id,
-                                try await codex.readWeeklyUsage(profileHome: read.home, expectedAccountID: read.accountID)
-                            ))
+                            let usage = try await Self.readUsage(client: codex, home: read.home, accountID: read.accountID)
+                            results.append(.success(read.id, usage))
                         } catch {
                             results.append(.failure(read.id, error.localizedDescription))
                         }
                     }
-                    return results
+                    return (.codex, results)
                 }
             }
-            for await batch in group {
-                for result in batch where !Task.isCancelled {
+            var queue = pending.makeIterator()
+            for _ in 0..<Self.maxUsageGroups {
+                guard !Task.isCancelled, let next = queue.next() else { break }
+                group.addTask(operation: next)
+            }
+            while let batch = await group.next() {
+                guard !Task.isCancelled else { break }
+                if batch.provider == .codex, let next = queue.next() {
+                    group.addTask(operation: next)
+                }
+                for result in batch.results where !Task.isCancelled {
                     switch result {
                     case let .success(id, usage):
                         guard let account = accounts.first(where: { $0.id == id }) else { continue }
